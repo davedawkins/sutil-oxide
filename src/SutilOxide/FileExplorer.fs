@@ -89,7 +89,7 @@ type Msg =
 //    | TestIsFolder of string
     | SetCwdForce of string
     // | SetCwd of string
-    | SetListing of (string[] * string[])
+    | SetListing of (string * string[] * string[])
 
 type SessionState = {
     Cwd : string
@@ -107,6 +107,9 @@ type Model = {
     Editing : string
     Files : string[]
     Folders : string[]
+    /// The folder `Files` and `Folders` were listed from. `Cwd` changes at once, the listing later, so
+    /// the view builds its paths from this one.
+    Listed : string
 }
 
 // let saveSessionState (m : Model) =
@@ -134,6 +137,7 @@ let init (fs : IFsAsync, s : SessionState) =
         Selected = s.Selected
         Files = Array.empty
         Folders = Array.empty
+        Listed = s.Cwd
         Error = None
         Renaming = false
         Editing = s.Editing
@@ -158,27 +162,33 @@ let update edit drop msg (model : Model) =
     match msg with
 
     | DropFiles fileList ->
-        model, Cmd.OfFunc.perform ((drop()) fileList model.Fs) model.Cwd (fun _ -> Refresh)
+        model, Cmd.OfFunc.perform ((drop()) fileList model.Fs) model.Listed (fun _ -> Refresh)
 
-    | SetListing (files, folders) ->
+    // A listing for a folder Cwd has since left is stale; the newer fetch, or its error, decides.
+    | SetListing (listed, _, _) when listed <> model.Cwd ->
+        model, Cmd.none
+
+    | SetListing (listed, files, folders) ->
         let selected = 
             if model.Selected = "" then
                 ""
             else
                 let name = Path.getFileName model.Selected
-                if files |> Array.contains name || folders |> Array.contains name then
+                // Same name in another folder is not the same entry: Delete would remove a file off screen.
+                if FileSystem.Internal.canonical (Path.getFolderName model.Selected) = FileSystem.Internal.canonical listed && (files |> Array.contains name || folders |> Array.contains name) then
                     model.Selected
                 else 
                     ""
 
-        { model with Files = files; Folders = folders }, 
+        { model with Listed = listed; Files = files; Folders = folders; Error = None }, 
             Cmd.batch [
                 Cmd.ofMsg Refresh
                 Cmd.ofMsg (SetSelected selected)
             ]
 
     | FetchListing ->
-        model, Cmd.OfPromise.either (fetchListing model.Fs) (model.Cwd) SetListing SetError
+        let cwd = model.Cwd
+        model, Cmd.OfPromise.either (fetchListing model.Fs) cwd (fun (files, folders) -> SetListing (cwd, files, folders)) SetError
 
     | Refresh -> { model with RefreshId = model.RefreshId + 1 }, Cmd.none
 
@@ -190,7 +200,7 @@ let update edit drop msg (model : Model) =
 
     | Edit name ->
         if (name <> "") then
-            edit (Path.combine model.Cwd name)
+            edit (Path.combine model.Listed name)
         { model with Editing = name }, Cmd.none
 
     | RenameTo name ->
@@ -198,7 +208,7 @@ let update edit drop msg (model : Model) =
             promise {
                 if name.Contains("/") then failwithf "Invalid file name: %s" name
                 if (model.Selected <> "") then
-                    do! model.Fs.RenameFile( model.Selected, Path.combine model.Cwd name )
+                    do! model.Fs.RenameFile( model.Selected, Path.combine model.Listed name )
             }
         { model with Renaming = false }, Cmd.OfPromise.either tryRename () (fun _ -> SetSelected model.Selected) SetError
 
@@ -217,7 +227,7 @@ let update edit drop msg (model : Model) =
 
     | SelectPath path ->
         let folder = Path.getFolderName(path)
-        if folder = model.Cwd then
+        if folder = model.Cwd && folder = model.Listed then
             model, Cmd.ofMsg (SetSelected path)
         else
             model, 
@@ -262,8 +272,8 @@ let update edit drop msg (model : Model) =
         let tryCreate() =
             promise {
                 let name = "NewFile.md"
-                do! model.Fs.SetFileContent( Path.combine (model.Cwd) name, "" )
-                return Path.combine model.Cwd  name
+                do! model.Fs.SetFileContent( Path.combine (model.Listed) name, "" )
+                return Path.combine model.Listed  name
             }
 
         model, Cmd.OfPromise.either tryCreate () Created SetError
@@ -399,7 +409,7 @@ let fileExplorer (classifier : string -> string) iconselector dispatch (m : Mode
         let files = e.dataTransfer.files;
         dispatch (DropFiles files)
 
-    let cwd = m.Cwd
+    let cwd = m.Listed
     let fs = m.Fs
 
     let icon path def =
@@ -542,7 +552,7 @@ type FileExplorer( fs : IFsAsync ) =
         Bind.el( model, fileExplorer classifier iconselector dispatch )
 
     let exists (items : string[]) (path : string) =
-        items |> Array.exists (fun f -> path = Path.combine (model.Value.Cwd) f)
+        items |> Array.exists (fun f -> path = Path.combine (model.Value.Listed) f)
 
     do
         fs.OnChanged( wireFsEvents (createTimeout()) (fun () -> model.Value.Cwd) dispatch ) |> Promise.start
