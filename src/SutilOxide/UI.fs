@@ -1100,6 +1100,8 @@ module Forms =
             Step : float
             SystemTypeName : string
             Attrs : (string * string)[]
+            /// Wraps whichever editor the field's type selects, so a caller can add controls around any of them
+            Wrap : ((IStore<string> -> Core.SutilElement) -> IStore<string> -> Core.SutilElement) option
         }
 
         static member Empty<'T>() = 
@@ -1115,6 +1117,7 @@ module Forms =
                     Enabled = Value.Const true
                     Tooltip = Value.Const ""
                     Attrs = [||]
+                    Wrap = None
                     Value = Value.Const Unchecked.defaultof<'T> } : Field<'T>
 
         /// Map system types to input type
@@ -1173,6 +1176,7 @@ module Forms =
         member __.WithCustomEditor( f ) = { __ with Editor = FieldEditor.Ctor f }
         member __.WithLabel( s : string ) : Field<'T> = { __ with Label = s }
         member __.WithSuffix( s : string ) : Field<'T> = { __ with Suffix = s }
+        member __.WithWrap( w : (IStore<string> -> Core.SutilElement) -> IStore<string> -> Core.SutilElement ) : Field<'T> = { __ with Wrap = Some w }
         member __.WithParse( p : Parser<'T> ) : Field<'T> = { __ with Parse = p }
         member __.WithFormat( f : 'T -> string ) : Field<'T> = { __ with Format = f }
         member __.WithSet( s : 'T -> unit ) : Field<'T> = { __ with Set = Some s }
@@ -1593,6 +1597,7 @@ module Forms =
                             false, fun errors -> 
                                 ctor (__,errors)
 
+                let editor = match __.Wrap with Some wrap -> wrap editor | None -> editor
                 __.BuildInto( isTextEditable, fun _ error -> editor error )
 
             member __.Build() =
