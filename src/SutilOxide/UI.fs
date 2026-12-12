@@ -927,6 +927,8 @@ type IsActiveSignal = DockPane -> ISignal<bool>
 type IPaneController =
     abstract CreatePane: paneKey:string * PaneOption list -> unit
     abstract UnlistPane: paneKey:string -> unit
+    /// A hidden pane is gone from the dock, tab and all, so an area of only hidden panes can hide; it stays hidden until shown.
+    abstract SetHidden: paneKey:string * hidden:bool -> unit
     abstract MinimizePane: paneKey:string -> unit
     abstract ContainsPane: paneKey:string -> bool
     abstract RemovePane: paneKey: string -> unit
