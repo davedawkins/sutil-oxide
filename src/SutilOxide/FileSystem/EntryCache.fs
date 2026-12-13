@@ -6,17 +6,17 @@ module SutilOxide.EntryCache
 open System.Collections.Generic
 open SutilOxide.FileSystem
 
-// #552: recency is a monotonic access-tick per entry (Dictionary<uid,tick>) rather than an
-// explicit order list -- touch is then a single dictionary write, O(1) regardless of entry count.
-// The tradeoff (per the issue's own suggested fix) is that finding the LRU victim on eviction is
-// an O(n) scan over resident entries; that's acceptable because evictions are rare once the
-// working set is warm (the entry count stays roughly stable under a byte budget), while touch is
-// the hot path -- 234,544 touches measured in one compile vs a comparatively tiny eviction count.
+// fsimgo#1443: recency is an intrusive doubly-linked list over uids (prevOf/nextOf + head/tail,
+// sentinel -1; uids are non-negative) -- touch relinks in O(1) and the eviction victim reads off
+// the head in O(1). This replaces #552's access-tick scheme, whose eviction was an O(n) scan over
+// resident entries: under sustained budget pressure every Put paid that scan.
 type LruByteCache<'v>(sizeOf: 'v -> int, initialBudgetBytes: int, entryCeilingBytes: int) =
     let store = Dictionary<int, 'v>()
     let sizes = Dictionary<int, int>()
-    let accessTick = Dictionary<int, int64>()
-    let mutable clock = 0L
+    let prevOf = Dictionary<int, int>()
+    let nextOf = Dictionary<int, int>()
+    let mutable head = -1   // least recently used
+    let mutable tail = -1   // most recently used
     let mutable totalBytes = 0
     let mutable budgetBytes = initialBudgetBytes
 
@@ -27,9 +27,27 @@ type LruByteCache<'v>(sizeOf: 'v -> int, initialBudgetBytes: int, entryCeilingBy
     let mutable highWaterEntries = 0
     let mutable highWaterBytes = 0
 
+    let unlink (uid: int) =
+        match prevOf.TryGetValue uid with
+        | false, _ -> ()
+        | true, p ->
+            let n = nextOf.[uid]
+            if p >= 0 then nextOf.[p] <- n else head <- n
+            if n >= 0 then prevOf.[n] <- p else tail <- p
+            prevOf.Remove uid |> ignore
+            nextOf.Remove uid |> ignore
+
+    let pushMru (uid: int) =
+        prevOf.[uid] <- tail
+        nextOf.[uid] <- -1
+        if tail >= 0 then nextOf.[tail] <- uid else head <- uid
+        tail <- uid
+
     let touch (uid: int) =
-        clock <- clock + 1L
-        accessTick.[uid] <- clock
+        // Already most-recent: the hot repeat-read path relinks nothing
+        if tail <> uid then
+            unlink uid
+            pushMru uid
 
     let removeInternal (uid: int) =
         match store.TryGetValue uid with
@@ -37,20 +55,11 @@ type LruByteCache<'v>(sizeOf: 'v -> int, initialBudgetBytes: int, entryCeilingBy
             totalBytes <- totalBytes - sizes.[uid]
             store.Remove uid |> ignore
             sizes.Remove uid |> ignore
-            accessTick.Remove uid |> ignore
+            unlink uid
         | false, _ -> ()
 
-    let findLruUid () =
-        let mutable lruUid = -1
-        let mutable lruTick = System.Int64.MaxValue
-        for kv in accessTick do
-            if kv.Value < lruTick then
-                lruTick <- kv.Value
-                lruUid <- kv.Key
-        lruUid
-
     let evictOneLru () =
-        let uid = findLruUid ()
+        let uid = head
         if uid >= 0 then
             removeInternal uid
             evictions <- evictions + 1
@@ -95,7 +104,7 @@ type LruByteCache<'v>(sizeOf: 'v -> int, initialBudgetBytes: int, entryCeilingBy
             store.[uid] <- v
             sizes.[uid] <- size
             totalBytes <- totalBytes + size
-            touch uid
+            pushMru uid
             evictWhileOverBudget ()
         bumpHighWater ()
 
@@ -106,7 +115,8 @@ type LruByteCache<'v>(sizeOf: 'v -> int, initialBudgetBytes: int, entryCeilingBy
 
     /// Drop every cached entry -- for when the backing store has discarded writes this cache recorded. fsimgo#569
     member _.Clear() =
-        store.Clear(); sizes.Clear(); accessTick.Clear(); totalBytes <- 0
+        store.Clear(); sizes.Clear(); prevOf.Clear(); nextOf.Clear()
+        head <- -1; tail <- -1; totalBytes <- 0
 
     member _.SetBudget(bytes: int) =
         budgetBytes <- bytes
