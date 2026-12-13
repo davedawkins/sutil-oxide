@@ -96,7 +96,8 @@ type LruByteCache<'v>(sizeOf: 'v -> int, initialBudgetBytes: int, entryCeilingBy
     /// from displacing the rest of the working set.
     member this.Put(uid: int, v: 'v) =
         let size = sizeOf v
-        if size > entryCeilingBytes then
+        // A negative uid would collide with the list's -1 sentinel and corrupt the chain: refuse it
+        if size > entryCeilingBytes || uid < 0 then
             admissionRefused <- admissionRefused + 1
             removeInternal uid
         else
