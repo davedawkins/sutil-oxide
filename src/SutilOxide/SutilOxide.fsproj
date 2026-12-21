@@ -2,6 +2,8 @@
   <PropertyGroup>
     <TargetFramework>netstandard2.0</TargetFramework>
     <DefineConstants>$(DefineConstants);FABLE_COMPILER;</DefineConstants>
+    <!-- FS3886 (F# 10, Fable 6): one-tuple lists are intended -->
+    <NoWarn>$(NoWarn);3886</NoWarn>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="JsHelpers.fs" />
