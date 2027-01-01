@@ -41,6 +41,10 @@ type KeyedStorageFileSystemAsync( keyStorage : IKeyedStorageAsync ) =
     let mutable tracingEnabled = false
     let topReads = System.Collections.Generic.Dictionary<int, int>()
 
+    // Path -> uid, for paths that resolved (#1620). Every read walked its path from the root, an entry lookup per folder,
+    // and a compile made some 200,000 of those. A remove or a rename can change what a path means, so either empties it.
+    let pathUids = System.Collections.Generic.Dictionary<string, Uid>()
+
     let bumpTopRead (uid: int) =
         if tracingEnabled then
             let cur = match topReads.TryGetValue uid with | true, v -> v | _ -> 0
@@ -149,6 +153,7 @@ type KeyedStorageFileSystemAsync( keyStorage : IKeyedStorageAsync ) =
         promise {
             do! init()
             entryCache.Remove(e.Uid)
+            pathUids.Clear()
             do! keyStorage.Remove (uidKey e.Uid)
         }
 
@@ -274,7 +279,18 @@ type KeyedStorageFileSystemAsync( keyStorage : IKeyedStorageAsync ) =
                 }
 
         if path = "" then Promise.lift (Error "Invalid path: empty string -- the root's spelling is '/' (#998)")
-        else findUid 0 parts 0
+        else
+            match pathUids.TryGetValue path with
+            | true, uid -> Promise.lift (Ok uid)
+            | _ ->
+                findUid 0 parts 0
+                |> Promise.map (fun found ->
+                    match found with
+                    | Ok uid ->
+                        if pathUids.Count >= 65536 then pathUids.Clear()
+                        pathUids.[path] <- uid
+                    | Error _ -> ()
+                    found)
 
     let getEntryByPath path = 
         promise {
@@ -555,7 +571,10 @@ type KeyedStorageFileSystemAsync( keyStorage : IKeyedStorageAsync ) =
                 return raise ex
         }
 
-    let rec removeDeep (path : string) : Promise<unit> =
+    // The entry at `path` and everything under it go in one transaction: each entry is deleted as the walk leaves it,
+    // and the parent gives up the name once. Removing siblings side by side had each rewrite the folder's child list
+    // from its own stale read, which left any folder of two entries "not empty".
+    let removeDeep (path : string) : Promise<unit> =
         promise {
             let path = path |> Internal.canonical
             if path = "/" then failwith "Cannot remove '/'" // guard before the walk, or the children die first (#998)
@@ -563,15 +582,36 @@ type KeyedStorageFileSystemAsync( keyStorage : IKeyedStorageAsync ) =
 
             match entry with
             | Ok e ->
+                let removed = ResizeArray<string>()
+                let rec delTree (e : EntryStorage) (p : string) : Promise<unit> =
+                    promise {
+                        for (name, uid) in e.Children do
+                            let! child = getEntry uid
+                            match child with
+                            | Ok c -> do! delTree c (Path.combine p name)
+                            | Error _ -> ()
+                        do! delEntry e
+                        removed.Add p
+                    }
 
-                if e.Type = EntryType.Folder then
-                    let! childFolders = getEntriesWhere (fun e -> e.Type = Folder) path
-                    let! childFiles   = getEntriesWhere (fun e -> e.Type = File) path
-                    let! _ =  childFolders |> Array.map (fun name -> removeDeep (Path.combine path name)) |> Promise.all
-                    let! _ =  childFiles |> Array.map (fun name -> removeFile (Path.combine path name)) |> Promise.all
-                    ()
-                    
-                do! removeFile path
+                keyStorage.BeginBulk()
+                try
+                    let! parent = getEntryByPath (Path.getFolderName path)
+                    let name = Path.getFileNameWithExt path
+                    do! delTree e path
+                    match parent with
+                    | Ok pe -> do! putEntry { pe with Content = pe.Children |> Array.filter (fun (n, _) -> n <> name) |> ChildEntries }
+                    | Error s -> failwith ("Remove failed: " + path + ": " + s)
+                    do! keyStorage.CommitBulk()
+                with ex ->
+                    // Discard the removal whole; the entry cache recorded deletions that never reached storage.
+                    keyStorage.AbortBulk()
+                    entryCache.Clear()
+                    pathUids.Clear()
+                    return raise ex
+
+                // Children before their folder, as removing them one at a time reported them.
+                for p in removed do notifyOnChange (FileSystemEvent.Removed p)
 
             | _ -> return ()
         }
@@ -579,6 +619,7 @@ type KeyedStorageFileSystemAsync( keyStorage : IKeyedStorageAsync ) =
     // Optimized with batch operations
     let renameFile(path : string, newNameOrPath : string) =
         promise {
+            pathUids.Clear()
             beginBatch()
             try
                 let cpath = path |> Internal.canonical
@@ -636,9 +677,12 @@ type KeyedStorageFileSystemAsync( keyStorage : IKeyedStorageAsync ) =
                                         return Ok ()
                                     }
                 
+                // The rename's own lookups resolved the old name again, so the kept paths are emptied once it is done.
+                pathUids.Clear()
                 do! commitBatch()
                 notifyOnChange (FileSystemEvent.Renamed (cpath,npath))
             with ex ->
+                pathUids.Clear()
                 do! commitBatch()
                 return raise ex
         }
@@ -690,6 +734,7 @@ type KeyedStorageFileSystemAsync( keyStorage : IKeyedStorageAsync ) =
             promise {
                 let! fixedCount = repair()
                 entryCache.Clear()
+                pathUids.Clear()
                 do! initRoot()
                 return fixedCount
             }
@@ -843,6 +888,7 @@ with
                         // Discard the chunk whole; the entry cache recorded writes that no longer exist.
                         keyStorage.AbortBulk()
                         entryCache.Clear()
+                        pathUids.Clear()
                         return raise ex
                 }
 
