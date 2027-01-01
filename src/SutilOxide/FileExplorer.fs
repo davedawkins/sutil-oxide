@@ -554,8 +554,10 @@ type FileExplorer( fs : IFsAsync ) =
     let exists (items : string[]) (path : string) =
         items |> Array.exists (fun f -> path = Path.combine (model.Value.Listed) f)
 
-    do
-        fs.OnChanged( wireFsEvents (createTimeout()) (fun () -> model.Value.Cwd) dispatch ) |> Promise.start
+    // Released by Dispose: an explorer that outlives what it shows otherwise handles every later change to the store. Until the
+    // release lands a change can still arrive, and the disposed model has no folder to read.
+    let mutable disposed = false
+    let changes = fs.OnChanged( wireFsEvents (createTimeout()) (fun () -> if disposed then "" else model.Value.Cwd) dispatch )
 
     with
         member _.View( classifier : string -> string, iconselector : string -> string ) = view classifier iconselector 
@@ -575,8 +577,15 @@ type FileExplorer( fs : IFsAsync ) =
         member _.Folders = model.Value.Folders
         member __.ExistsInCwd( path : string ) = 
             exists (__.Files) path || exists (__.Folders) path
-        member __.IsFileInCwd( path : string ) = 
+        member __.IsFileInCwd( path : string ) =
             exists (__.Files) path
+
+        interface System.IDisposable with
+            member _.Dispose() =
+                disposed <- true
+                changes |> Promise.iter (fun stop -> stop.Dispose())
+                // The model too: a store left undisposed keeps its subscriptions, and the handlers they reach
+                model.Dispose()
         // member __.IsFolderInCwd( path : string ) = 
             // Fable.Core.JS.console.log("IsFolder: ", path, __.Folders)
             // path = "/" || exists (__.Folders) path
